@@ -1,12 +1,14 @@
 package sip
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"time"
 )
 
 type ClientTx struct {
+	byeCtx context.Context // Same budget for the first write and any UDP retransmits.
 	baseTx
 	responses    chan *Response
 	timer_a_time time.Duration // Current duration of timer A.
@@ -34,9 +36,16 @@ func NewClientTx(key string, origin *Request, conn Connection, logger *slog.Logg
 }
 
 func (tx *ClientTx) Init() error {
+	return tx.init(context.Background())
+}
+
+func (tx *ClientTx) init(ctx context.Context) error {
 	tx.initFSM()
 
-	if err := tx.conn.WriteMsg(tx.origin); err != nil {
+	if tx.origin.Method == BYE {
+		tx.byeCtx = ctx
+	}
+	if err := tx.writeRequest(); err != nil {
 		e := fmt.Errorf("fail to write request on init req=%q: %w", tx.origin.StartLine(), err)
 		return wrapTransportError(e)
 	}
@@ -203,6 +212,19 @@ func (tx *ClientTx) ack() {
 	}
 }
 
+// Both the response wait and Timer B start after the initial write. A
+// backpressured socket must not hold BYE past the caller's budget.
+func (tx *ClientTx) writeRequest() error {
+	if tx.byeCtx != nil {
+		if c, ok := tx.conn.(interface {
+			writeMsg(context.Context, Message) error
+		}); ok {
+			return c.writeMsg(tx.byeCtx, tx.origin)
+		}
+	}
+	return tx.conn.WriteMsg(tx.origin)
+}
+
 func (tx *ClientTx) resend() {
 	select {
 	case <-tx.done:
@@ -212,7 +234,7 @@ func (tx *ClientTx) resend() {
 
 	// tx.log.Debug("resend origin request")
 
-	err := tx.conn.WriteMsg(tx.origin)
+	err := tx.writeRequest()
 	if err != nil {
 		tx.log.Debug("Fail to resend request", "error", err, "req", tx.origin.StartLine())
 		err := wrapTransportError(err)

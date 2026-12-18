@@ -2,9 +2,11 @@ package sip
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"golang.org/x/sync/singleflight"
 )
@@ -52,14 +54,19 @@ func (p *ConnectionPool) init() {
 	p.m = make(map[string]Connection)
 }
 
-func (p *ConnectionPool) addSingleflight(raddr Addr, laddr Addr, reuse bool, do func() (Connection, error)) (Connection, error) {
+func (p *ConnectionPool) addSingleflight(ctx context.Context, raddr Addr, laddr Addr, reuse bool, do func() (Connection, error)) (Connection, error) {
 	a := raddr.String()
 
 	if laddr.Port > 0 || reuse {
 		// TODO: implement singleflight without  type conversion
 		laddrStr := laddr.String()
-		// We create or return existing
-		conn, err, _ := p.sf.Do(laddrStr+a, func() (any, error) {
+		// A BYE can share a dial with a transaction that has a much longer
+		// deadline. Let followers leave without cancelling the owner's dial.
+		var started atomic.Bool
+		result := p.sf.DoChan(laddrStr+a, func() (any, error) {
+			if !started.CompareAndSwap(false, true) {
+				return nil, ctx.Err()
+			}
 			if laddr.Port > 0 {
 				if c := p.getUnref(laddrStr); c != nil {
 					return c, nil
@@ -85,10 +92,21 @@ func (p *ConnectionPool) addSingleflight(raddr Addr, laddr Addr, reuse bool, do 
 			p.m[c.LocalAddr().String()] = c
 			return c, nil
 		})
-		if err != nil {
-			return nil, err
+		var r singleflight.Result
+		select {
+		case r = <-result:
+		case <-ctx.Done():
+			if started.CompareAndSwap(false, true) {
+				return nil, ctx.Err()
+			}
+			// We own the dial. Join it so the caller can start its read loop
+			// and balance the connection reference even if cancellation raced success.
+			r = <-result
 		}
-		c := conn.(Connection)
+		if r.Err != nil {
+			return nil, r.Err
+		}
+		c := r.Val.(Connection)
 		c.Ref(1)
 		return c, nil
 	}
@@ -151,9 +169,8 @@ func (p *ConnectionPool) getUnref(a string) (c Connection) {
 // CloseAndDelete closes c and removes addr only if it still refers to c.
 // A replacement connection registered at addr is left in the pool.
 func (p *ConnectionPool) CloseAndDelete(c Connection, addr string) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.deleteIfCurrentLocked(addr, c)
+	p.deleteExact(addr, c)
+	// TLS close_notify may block. Do not hold up unrelated pool lookups.
 	ref, _ := c.TryClose() // Be nice. Saves from double closing
 	if ref > 0 {
 		return c.Close()
@@ -201,15 +218,12 @@ func (p *ConnectionPool) deleteIfCurrentLocked(addr string, c Connection) {
 // Clear will clear all connection from pool and close them
 func (p *ConnectionPool) Clear() error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	defer func() {
-		// Remove all
-		p.m = make(map[string]Connection)
-	}()
+	entries := p.m
+	p.m = make(map[string]Connection)
+	p.mu.Unlock()
 
 	var werr error
-	for _, c := range p.m {
+	for _, c := range entries {
 		if c.Ref(0) <= 0 {
 			continue
 		}

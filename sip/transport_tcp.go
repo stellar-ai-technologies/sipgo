@@ -3,6 +3,7 @@ package sip
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -102,7 +103,7 @@ func (t *TransportTCP) CreateConnection(ctx context.Context, laddr Addr, raddr A
 	// 	return nil, err
 	// }
 	// We do singleflight if laddr is required or connection reuse
-	conn, err := t.pool.addSingleflight(raddr, laddr, t.connectionReuse, func() (Connection, error) {
+	conn, err := t.pool.addSingleflight(ctx, raddr, laddr, t.connectionReuse, func() (Connection, error) {
 		var tladdr *net.TCPAddr = nil
 		if laddr.IP != nil {
 			tladdr = &net.TCPAddr{
@@ -261,6 +262,7 @@ type TCPConnection struct {
 
 	readTimeout  time.Duration
 	writeTimeout time.Duration
+	writes       writeGate
 
 	mu       sync.RWMutex
 	refcount int
@@ -318,14 +320,24 @@ func (c *TCPConnection) Read(b []byte) (n int, err error) {
 }
 
 func (c *TCPConnection) Write(b []byte) (n int, err error) {
-	if c.writeTimeout > 0 {
-		if err := c.Conn.SetWriteDeadline(time.Now().Add(c.writeTimeout)); err != nil {
-			return 0, err
-		}
-	}
+	return c.write(context.Background(), b)
+}
 
-	// Some debug hook. TODO move to proper way
-	n, err = c.Conn.Write(b)
+func (c *TCPConnection) write(ctx context.Context, b []byte) (n int, err error) {
+	n, err = c.writes.write(ctx, c.Conn, c.writeTimeout, func() (int, error) {
+		n, err := c.Conn.Write(b)
+		if err != nil {
+			if secure, ok := c.Conn.(*tls.Conn); ok {
+				// TLS writes cannot resume after a timeout, even with no bytes
+				// written. Unblock the pool reader without waiting for close_notify.
+				_ = secure.NetConn().Close()
+			} else if n > 0 {
+				// A truncated message would corrupt framing for the next dialog.
+				_ = c.Conn.Close()
+			}
+		}
+		return n, err
+	})
 	if SIPDebug {
 		logSIPWrite("TCP", c.Conn.LocalAddr().String(), c.Conn.RemoteAddr().String(), b[:n])
 	}
@@ -333,13 +345,17 @@ func (c *TCPConnection) Write(b []byte) (n int, err error) {
 }
 
 func (c *TCPConnection) WriteMsg(msg Message) error {
+	return c.writeMsg(context.Background(), msg)
+}
+
+func (c *TCPConnection) writeMsg(ctx context.Context, msg Message) error {
 	buf := bufPool.Get().(*bytes.Buffer)
 	defer bufPool.Put(buf)
 	buf.Reset()
 	msg.StringWrite(buf)
 	data := buf.Bytes()
 
-	n, err := c.Write(data)
+	n, err := c.write(ctx, data)
 	if err != nil {
 		return fmt.Errorf("conn %s write err=%w", c.RemoteAddr().String(), err)
 	}

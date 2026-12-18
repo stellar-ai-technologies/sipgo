@@ -348,7 +348,7 @@ func (txl *TransactionLayer) Request(ctx context.Context, req *Request) (*Client
 		return nil, err
 	}
 
-	if err := tx.Init(); err != nil {
+	if err := tx.init(ctx); err != nil {
 		tx.Terminate()
 		return nil, err
 	}

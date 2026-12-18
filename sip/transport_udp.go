@@ -93,7 +93,7 @@ func (t *TransportUDP) createConnection(ctx context.Context, laddr Addr, raddr A
 	}
 	addr := raddr.String()
 
-	conn, err := t.pool.addSingleflight(raddr, laddr, t.connectionReuse, func() (Connection, error) {
+	conn, err := t.pool.addSingleflight(ctx, raddr, laddr, t.connectionReuse, func() (Connection, error) {
 		udpconn, err := lc.ListenPacket(ctx, protocol, laddrStr)
 		if err != nil {
 			return nil, err
@@ -240,6 +240,7 @@ type UDPConnection struct {
 	PacketConn net.PacketConn
 	PacketAddr string // For faster matching
 	Listener   bool
+	writes     writeGate
 
 	mu       sync.RWMutex
 	refcount int
@@ -309,8 +310,11 @@ func (c *UDPConnection) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
 }
 
 func (c *UDPConnection) WriteTo(b []byte, addr net.Addr) (n int, err error) {
-	// Some debug hook. TODO move to proper way
-	n, err = c.PacketConn.WriteTo(b, addr)
+	return c.writeTo(context.Background(), b, addr)
+}
+
+func (c *UDPConnection) writeTo(ctx context.Context, b []byte, addr net.Addr) (n int, err error) {
+	n, err = c.writes.write(ctx, c.PacketConn, 0, func() (int, error) { return c.PacketConn.WriteTo(b, addr) })
 	if SIPDebug && err == nil {
 		logSIPWrite("UDP", c.PacketConn.LocalAddr().String(), addr.String(), b[:n])
 	}
@@ -318,6 +322,10 @@ func (c *UDPConnection) WriteTo(b []byte, addr net.Addr) (n int, err error) {
 }
 
 func (c *UDPConnection) WriteMsg(msg Message) error {
+	return c.writeMsg(context.Background(), msg)
+}
+
+func (c *UDPConnection) writeMsg(ctx context.Context, msg Message) error {
 	buf := bufPool.Get().(*bytes.Buffer)
 	defer bufPool.Put(buf)
 	buf.Reset()
@@ -351,7 +359,7 @@ func (c *UDPConnection) WriteMsg(msg Message) error {
 		raddr.Port = DefaultUdpPort
 	}
 
-	n, err = c.WriteTo(data, &raddr)
+	n, err = c.writeTo(ctx, data, &raddr)
 	if err != nil {
 		return fmt.Errorf("udp conn %s err. %w", c.PacketConn.LocalAddr().String(), err)
 	}

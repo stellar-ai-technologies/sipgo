@@ -1,6 +1,7 @@
 package sip
 
 import (
+	"context"
 	"net"
 	"sync"
 	"testing"
@@ -95,7 +96,7 @@ func TestConnectionPoolSizeDuringConnectionCreation(t *testing.T) {
 		writers.Add(1)
 		go func() {
 			defer writers.Done()
-			_, err := pool.addSingleflight(
+			_, err := pool.addSingleflight(context.Background(),
 				Addr{IP: net.ParseIP("127.0.0.2"), Port: 5000 + i},
 				Addr{}, false,
 				func() (Connection, error) { return poolTestConnection(), nil },
