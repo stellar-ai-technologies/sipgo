@@ -193,7 +193,7 @@ func (s *DialogClientSession) buildReq(req *sip.Request) {
 // Close must be always called in order to cleanup some internal resources
 // Consider that this will not send BYE or CANCEL or change dialog state
 func (s *DialogClientSession) Close() error {
-	if s.onClose != nil {
+	if s.onClose != nil && s.closed.CompareAndSwap(false, true) {
 		s.onClose()
 	}
 	// s.ua.dialogs.Delete(s.ID)
@@ -463,40 +463,31 @@ func (s *DialogClientSession) Bye(ctx context.Context) error {
 }
 
 func (s *DialogClientSession) WriteBye(ctx context.Context, bye *sip.Request) error {
-	defer s.Close()
-
-	state := s.state.Load()
-	// In case dialog terminated
-	if sip.DialogState(state) == sip.DialogStateEnded {
+	state := s.LoadState()
+	if state == sip.DialogStateEnded {
 		return nil
 	}
-
-	// 	The caller's UA MAY send a BYE for either
-	//    confirmed or early dialog
-	if sip.DialogState(state) != sip.DialogStateConfirmed && !s.isEarlyDialog() {
+	if state != sip.DialogStateConfirmed && !s.isEarlyDialog() {
 		return fmt.Errorf("Dialog not confirmed or did not receive yet any response")
 	}
-
+	if state == sip.DialogStateConfirmed && !s.beginBye() {
+		return nil
+	}
 	tx, err := s.TransactionRequest(ctx, bye)
-	if err != nil {
+	// An early INVITE may still succeed if the BYE could not be sent.
+	if err != nil && state != sip.DialogStateConfirmed {
 		return err
 	}
-	defer s.inviteTx.Terminate() // Terminates INVITE in all cases
-	defer tx.Terminate()         // Terminates current transaction
-
-	// Wait 200
-	select {
-	case res := <-tx.Responses():
-		if res.StatusCode != 200 {
-			return ErrDialogResponse{res}
-		}
-		s.setState(sip.DialogStateEnded)
-		return nil
-	case <-tx.Done():
-		return tx.Err()
-	case <-ctx.Done():
-		return ctx.Err()
+	defer s.Close()
+	defer s.inviteTx.Terminate()
+	if err == nil {
+		defer tx.Terminate()
+		err = waitBye(ctx, tx)
 	}
+	if err == nil || state == sip.DialogStateConfirmed {
+		s.endWithCause(err)
+	}
+	return err
 }
 
 func (s *DialogClientSession) isEarlyDialog() bool {

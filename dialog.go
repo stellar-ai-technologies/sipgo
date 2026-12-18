@@ -21,6 +21,9 @@ type ErrDialogResponse struct {
 }
 
 func (e ErrDialogResponse) Error() string {
+	if cseq := e.Res.CSeq(); cseq != nil && cseq.MethodName == sip.BYE {
+		return fmt.Sprintf("BYE failed with response: %s", e.Res.StartLine())
+	}
 	return fmt.Sprintf("Invite failed with response: %s", e.Res.StartLine())
 }
 
@@ -40,7 +43,9 @@ type Dialog struct {
 	// Use it only as read only and do not change values
 	InviteResponse *sip.Response
 
-	state atomic.Int32
+	state      atomic.Int32
+	byeStarted atomic.Bool
+	closed     atomic.Bool
 
 	ctx    context.Context
 	cancel context.CancelCauseFunc
@@ -52,6 +57,8 @@ type Dialog struct {
 func (d *Dialog) Init() {
 	d.ctx, d.cancel = context.WithCancelCause(context.Background())
 	d.state = atomic.Int32{}
+	d.byeStarted = atomic.Bool{}
+	d.closed = atomic.Bool{}
 	d.lastCSeqNo = atomic.Uint32{}
 
 	// We may have sequence number initialized
@@ -93,36 +100,63 @@ func (d *Dialog) InitWithState(s sip.DialogState) {
 }
 
 func (d *Dialog) setState(s sip.DialogState) {
-	old := d.state.Swap(int32(s))
-	if old == int32(s) {
-		// Safety
-		return
-	}
+	d.setStateWithCause(s, nil)
+}
 
+func (d *Dialog) endWithCause(err error) {
+	d.setStateWithCause(sip.DialogStateEnded, err)
+}
+
+func (d *Dialog) setStateWithCause(s sip.DialogState, err error) {
+	// Ended is terminal. A late ACK must not resurrect a cleared dialog.
+	for {
+		old := d.LoadState()
+		if old == s || old == sip.DialogStateEnded {
+			return
+		}
+		if d.state.CompareAndSwap(int32(old), int32(s)) {
+			break
+		}
+	}
 	if s == sip.DialogStateEnded {
-		d.cancel(nil)
+		d.cancel(err)
 	}
-
 	if f := d.onStatePointer.Load(); f != nil {
-		cb := *f
-		cb(s)
+		(*f)(s)
 	}
 }
 
-// endWithCause sets dialog state ended and place context cause error
-// Experimental
-func (d *Dialog) endWithCause(err error) {
-	s := sip.DialogStateEnded
-	old := d.state.Swap(int32(s))
-	if old == int32(s) {
-		// Safety
-		return
-	}
-	d.cancel(err)
+// Claim the local BYE only once it is eligible to go on the wire. In
+// particular, timing out waiting for an ACK still leaves a BYE to send.
+func (d *Dialog) beginBye() bool {
+	return d.byeStarted.CompareAndSwap(false, true) && d.LoadState() != sip.DialogStateEnded
+}
 
-	if f := d.onStatePointer.Load(); f != nil {
-		cb := *f
-		cb(s)
+// IsTerminating reports whether the dialog has ended or a final local BYE
+// has started. In-dialog requests may arrive before the BYE reply.
+func (d *Dialog) IsTerminating() bool {
+	return d.byeStarted.Load() || d.LoadState() == sip.DialogStateEnded
+}
+
+func waitBye(ctx context.Context, tx sip.ClientTransaction) error {
+	for {
+		select {
+		case res := <-tx.Responses():
+			if res.IsProvisional() {
+				continue
+			}
+			if !res.IsSuccess() {
+				return ErrDialogResponse{res}
+			}
+			return nil
+		case <-tx.Done():
+			if err := tx.Err(); err != nil {
+				return err
+			}
+			return sip.ErrTransactionTerminated
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 }
 

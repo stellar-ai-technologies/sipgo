@@ -36,14 +36,12 @@ func (s *DialogServerSession) ReadBye(req *sip.Request, tx sip.ServerTransaction
 		return err
 	}
 
-	defer s.Close()
-	defer s.inviteTx.Terminate() // Terminat`es Invite transaction
-
-	res := sip.NewResponseFromRequest(req, 200, "OK", nil)
-	err := tx.Respond(res)
-	// A valid remote BYE ends the dialog even if its response cannot be sent.
+	// A valid remote BYE ends the dialog before a slow response write can
+	// let a crossed local BYE claim the terminal cause.
 	s.setState(sip.DialogStateEnded)
-	return err
+	defer s.Close()
+	defer s.inviteTx.Terminate()
+	return tx.Respond(sip.NewResponseFromRequest(req, 200, "OK", nil))
 }
 
 // Do does request response pattern. For more control over transaction use TransactionRequest
@@ -189,7 +187,7 @@ func (s *DialogServerSession) buildReq(req *sip.Request) {
 
 // Close is always good to call for cleanup or terminating dialog state
 func (s *DialogServerSession) Close() error {
-	if s.onClose != nil {
+	if s.onClose != nil && s.closed.CompareAndSwap(false, true) {
 		s.onClose()
 	}
 	return nil
@@ -365,65 +363,58 @@ func (s *DialogServerSession) Bye(ctx context.Context) error {
 	return s.WriteBye(ctx, bye)
 }
 
+// WaitForAck bounds the ACK wait separately from BYE delivery during teardown.
+// It returns nil once the dialog is confirmed, ended, or its INVITE transaction
+// has terminated (RFC 3261 §15). Cancellation terminates the INVITE transaction
+// but leaves the dialog open for a later BYE with a fresh context.
+func (s *DialogServerSession) WaitForAck(ctx context.Context) error {
+	if s.LoadState() < sip.DialogStateEstablished {
+		return fmt.Errorf("cannot wait for ACK before the INVITE succeeds")
+	}
+	for s.LoadState() == sip.DialogStateEstablished {
+		select {
+		case <-s.inviteTx.Done():
+			return ctx.Err()
+		case <-time.After(sip.T1):
+		case <-ctx.Done():
+			s.inviteTx.Terminate()
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
 func (s *DialogServerSession) WriteBye(ctx context.Context, bye *sip.Request) error {
-	state := s.state.Load()
-	// In case dialog terminated
-	if sip.DialogState(state) == sip.DialogStateEnded {
+	state := s.LoadState()
+	if state == sip.DialogStateEnded {
 		return nil
 	}
-
-	// https://datatracker.ietf.org/doc/html/rfc3261#section-15
-	// However, the callee's UA MUST NOT send a BYE on a confirmed dialog
-	// until it has received an ACK for its 2xx response or until the server
-	// transaction times out.
-	// if sip.DialogState(state) != sip.DialogStateConfirmed {
-	// 	return nil
-	// }
-
-	res := s.Dialog.InviteResponse
-
-	if !res.IsSuccess() {
+	if s.InviteResponse == nil || !s.InviteResponse.IsSuccess() {
 		return fmt.Errorf("can not send bye on NON success response")
 	}
-
-	// This is tricky
-	defer s.inviteTx.Terminate() // Terminates INVITE in all cases
-	for {
-		state = s.state.Load()
-		if sip.DialogState(state) < sip.DialogStateConfirmed {
-			select {
-			case <-s.inviteTx.Done():
-				// Wait until we timeout
-			case <-time.After(sip.T1):
-				// Recheck state
-				continue
-			case <-ctx.Done():
-				return ctx.Err()
-			}
+	if state < sip.DialogStateConfirmed {
+		if err := s.WaitForAck(ctx); err != nil {
+			return err
 		}
-
-		break
-	}
-
-	tx, err := s.TransactionRequest(ctx, bye)
-	if err != nil {
-		return err
-	}
-	defer tx.Terminate() // Terminates current transaction
-
-	// Wait 200
-	select {
-	case res := <-tx.Responses():
-		if res.StatusCode != 200 {
-			return ErrDialogResponse{res}
+		// ACK may have raced cancellation of the short wait.
+		if err := ctx.Err(); err != nil {
+			s.inviteTx.Terminate()
+			return err
 		}
-		s.setState(sip.DialogStateEnded)
+	}
+	defer s.inviteTx.Terminate()
+	if !s.beginBye() {
 		return nil
-	case <-tx.Done():
-		return tx.Err()
-	case <-ctx.Done():
-		return ctx.Err()
 	}
+	defer s.Close()
+	tx, err := s.TransactionRequest(ctx, bye)
+	if err == nil {
+		defer tx.Terminate()
+		err = waitBye(ctx, tx)
+	}
+	// RFC 3261 §15.1.1: a failed BYE does not extend the session.
+	s.endWithCause(err)
+	return err
 }
 
 func (dt *DialogServerSession) validateRequest(req *sip.Request) (err error) {
